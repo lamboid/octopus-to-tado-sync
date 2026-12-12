@@ -123,3 +123,43 @@ def test_nonadjacent_discrepancies_cannot_cancel():
         },
     ]
     assert reconcile_calibration_samples(samples, Decimal("2")) == ([], [0, 1])
+
+
+def three_day_readings():
+    intervals = []
+    cumulative = [{"intervalEnd": "2026-10-19", "value": "100"}]
+    value = Decimal("100")
+    for day in range(20, 29):
+        end = f"2026-10-{day}"
+        intervals.append({"intervalEnd": end, "value": "10"})
+        value += 20 + {24: -1, 25: -2, 26: 3}.get(day, 0)
+        cumulative.append({"intervalEnd": end, "value": str(value)})
+    return intervals, cumulative
+
+
+@pytest.mark.parametrize("inside", [23, 24])
+def test_exact_three_day_shift_uses_only_settled_checkpoints(inside, capsys):
+    result = calculate(
+        *three_day_readings(), checkpoints=[date(2026, 10, inside), date(2026, 10, 22)]
+    )
+    assert result == (50, date(2026, 10, 27), Decimal("2"), 9, date(2026, 10, 22))
+    assert "Independent calibration groups: 7" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "fault", ["unsettled", "gap", "partial", "wrong_total", "duplicate"]
+)
+def test_three_day_reconciliation_rejects_incomplete_evidence(fault):
+    intervals, cumulative = three_day_readings()
+    if fault == "unsettled":
+        cumulative[7]["value"] = str(Decimal(cumulative[7]["value"]) + Decimal("0.001"))
+    elif fault == "gap":
+        del intervals[5]
+    elif fault == "partial":
+        cumulative = cumulative[:7]
+    elif fault == "wrong_total":
+        intervals[0]["value"] = "10.001"
+    else:
+        intervals.append(intervals[0])
+    with pytest.raises(RuntimeError):
+        calculate(intervals, cumulative, checkpoints=[date(2026, 10, 18)])

@@ -70,7 +70,7 @@ def accumulation_effective_date(reading):
 
 
 def reconcile_calibration_samples(samples, factor):
-    """Pair adjacent allocation shifts only when their residuals cancel exactly."""
+    """Reconcile adjacent pairs first, then unambiguous exact three-day shifts."""
     pairs = []
     used = set()
     unresolved = []
@@ -95,7 +95,27 @@ def reconcile_calibration_samples(samples, factor):
         else:
             unresolved.append(index)
     # A later pairing may have resolved a previously unmatched sample.
-    return pairs, [index for index in unresolved if index not in used]
+    unresolved = set(unresolved) - used
+    triples = []
+    for first in range(len(samples) - 2):
+        group = (first, first + 1, first + 2)
+        if used.intersection(group) or not unresolved.intersection(group):
+            continue
+        days = [parse_api_date(samples[i]["end_date"]) for i in group]
+        if days[1] - days[0] != timedelta(days=1) or days[2] - days[1] != timedelta(
+            days=1
+        ):
+            continue
+        errors = [samples[i]["delta"] - factor * samples[i]["usage"] for i in group]
+        # Two shifts in the same direction must settle in full on the third day.
+        if errors[0] * errors[1] > 0 and sum(errors) == 0:
+            triples.append(group)
+    for group in triples:
+        if any(set(group).intersection(other) for other in triples if other != group):
+            continue
+        pairs.append(group)
+        unresolved.difference_update(group)
+    return pairs, sorted(unresolved)
 
 
 def get_calibrated_cumulative_delta(
@@ -146,12 +166,12 @@ def get_calibrated_cumulative_delta(
     ]
     ratios = [sample["ratio"] for sample in samples]
     factor = octopus_probe.decimal_median(ratios)
-    pairs, unresolved = (
+    groups, unresolved = (
         reconcile_calibration_samples(samples, factor)
         if factor is not None and factor != 0
         else ([], [])
     )
-    independent_groups = len(samples) - len(pairs)
+    independent_groups = len(samples) - sum(len(group) - 1 for group in groups)
     reasons = []
     if len(ratios) < 3:
         reasons.append("insufficient matched days (at least 3 required)")
@@ -159,7 +179,7 @@ def get_calibrated_cumulative_delta(
         reasons.append("missing or zero calibration factor")
     elif unresolved:
         reasons.append("inconsistent ratios (tolerance 0.01 from median)")
-    if pairs and independent_groups < 3:
+    if groups and independent_groups < 3:
         reasons.append(
             "insufficient independent calibration groups (at least 3 required)"
         )
@@ -174,11 +194,11 @@ def get_calibrated_cumulative_delta(
         ("Median ratio", str(factor)),
         ("Independent calibration groups", independent_groups),
     ]
-    for first, second in pairs:
+    for group in groups:
         diagnostics.append(
             (
                 "Exactly reconciled interval ends",
-                f"{samples[first]['end_date']} and {samples[second]['end_date']}",
+                " and ".join(samples[i]["end_date"] for i in group),
             )
         )
     for sample in samples:
@@ -207,11 +227,11 @@ def get_calibrated_cumulative_delta(
     if not available_dates:
         raise RuntimeError("Octopus returned no cumulative data before the cutoff")
     reading_date = max(available_dates)
-    # Never start/end a submitted delta inside a reconciled two-day span:
-    # its middle register value is the point known to have shifted.
+    # Only the closing register of a reconciled span has fully settled.
     shifted_dates = {
-        parse_api_date(samples[first]["end_date"]) - timedelta(days=1)
-        for first, _ in pairs
+        parse_api_date(samples[i]["end_date"]) - timedelta(days=1)
+        for group in groups
+        for i in group[:-1]
     }
     if reading_date in shifted_dates:
         raise RuntimeError(
@@ -233,6 +253,24 @@ def get_calibrated_cumulative_delta(
     aggregate_delta = Decimal(str(latest["value"])) - Decimal(str(checkpoint["value"]))
     if aggregate_delta <= 0:
         raise RuntimeError("Octopus cumulative register did not increase")
+    if any(len(group) == 3 for group in groups):
+        # Independently corroborate the complete proposed delta, including any
+        # days outside the calibration window, before accepting a three-day shift.
+        daily_usage = {}
+        for reading in interval_readings:
+            day = accumulation_effective_date(reading)
+            if day is not None and checkpoint_date < day <= reading_date:
+                value = Decimal(str(reading["value"]))
+                if day in daily_usage or not value.is_finite() or value < 0:
+                    raise RuntimeError("Invalid or duplicate daily interval volume")
+                daily_usage[day] = value
+        if (
+            len(daily_usage) != (reading_date - checkpoint_date).days
+            or sum(daily_usage.values()) * factor != aggregate_delta
+        ):
+            raise RuntimeError(
+                "Daily interval volumes do not confirm the complete register delta"
+            )
     return (
         float(aggregate_delta / factor),
         reading_date,
