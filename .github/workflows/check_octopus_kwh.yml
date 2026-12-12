@@ -55,13 +55,9 @@ jobs:
             --account-number "${{ secrets.OCTOPUS_ACCOUNT_NUMBER }}" \
             --days "${{ inputs.days }}"
 
-      - name: Read-only Tado tariff repair audit
+      - name: Read-only Octopus calibration evidence
         if: ${{ inputs.tariff_audit }}
         env:
-          TADO_EMAIL: ${{ secrets.TADO_EMAIL }}
-          TADO_PASSWORD: ${{ secrets.TADO_PASSWORD }}
           OCTOPUS_API_KEY: ${{ secrets.OCTOPUS_API_KEY }}
-          OCTOPUS_ACCOUNT_NUMBER: ${{ secrets.OCTOPUS_ACCOUNT_NUMBER }}
           OCTOPUS_MPRN: ${{ secrets.OCTOPUS_MPRN }}
-          OCTOPUS_GAS_SERIAL: ${{ secrets.OCTOPUS_GAS_SERIAL }}
-        run: python read_meter_checkpoint.py
+        run: python read_calibration_days.py
