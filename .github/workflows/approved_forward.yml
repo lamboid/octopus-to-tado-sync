@@ -1,0 +1,29 @@
+name: Apply approved forward tariffs 48965101397
+on:
+  push:
+    branches: [recovery/approved-forward-48965101397]
+    paths: ['.github/workflows/approved_forward.yml']
+permissions:
+  contents: read
+concurrency:
+  group: tado-octopus-sync
+  cancel-in-progress: false
+jobs:
+  forward:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      - run: pip install -r requirements.txt && playwright install chromium
+      - name: Apply and verify reviewed tariffs
+        env:
+          TADO_EMAIL: ${{ secrets.TADO_EMAIL }}
+          TADO_PASSWORD: ${{ secrets.TADO_PASSWORD }}
+          OCTOPUS_API_KEY: ${{ secrets.OCTOPUS_API_KEY }}
+          OCTOPUS_ACCOUNT_NUMBER: ${{ secrets.OCTOPUS_ACCOUNT_NUMBER }}
+          OCTOPUS_MPRN: ${{ secrets.OCTOPUS_MPRN }}
+          OCTOPUS_GAS_SERIAL: ${{ secrets.OCTOPUS_GAS_SERIAL }}
+        run: python apply_reviewed_forward.py
