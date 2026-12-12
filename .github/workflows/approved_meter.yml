@@ -1,0 +1,29 @@
+name: Apply approved December meter reading
+on:
+  push:
+    branches: [recovery/meter-20261210-verified]
+    paths: ['.github/workflows/approved_meter.yml']
+permissions:
+  contents: read
+concurrency:
+  group: tado-octopus-sync
+  cancel-in-progress: false
+jobs:
+  meter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      - run: pip install -r requirements.txt && playwright install chromium
+      - name: Apply and verify the approved meter reading
+        env:
+          TADO_EMAIL: ${{ secrets.TADO_EMAIL }}
+          TADO_PASSWORD: ${{ secrets.TADO_PASSWORD }}
+          OCTOPUS_API_KEY: ${{ secrets.OCTOPUS_API_KEY }}
+          OCTOPUS_MPRN: ${{ secrets.OCTOPUS_MPRN }}
+          OCTOPUS_GAS_SERIAL: ${{ secrets.OCTOPUS_GAS_SERIAL }}
+        run: python submit_reviewed_meter.py
+
