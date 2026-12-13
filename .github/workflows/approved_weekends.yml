@@ -1,0 +1,29 @@
+name: Extend approved November weekends
+on:
+  push:
+    branches: [recovery/november-weekends-49089923287]
+    paths: ['.github/workflows/approved_weekends.yml']
+permissions:
+  contents: read
+concurrency:
+  group: tado-octopus-sync
+  cancel-in-progress: false
+jobs:
+  forward:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      - run: pip install -r requirements.txt && playwright install chromium
+      - name: Apply and verify reviewed tariffs
+        env:
+          TADO_EMAIL: ${{ secrets.TADO_EMAIL }}
+          TADO_PASSWORD: ${{ secrets.TADO_PASSWORD }}
+          OCTOPUS_API_KEY: ${{ secrets.OCTOPUS_API_KEY }}
+          OCTOPUS_ACCOUNT_NUMBER: ${{ secrets.OCTOPUS_ACCOUNT_NUMBER }}
+          OCTOPUS_MPRN: ${{ secrets.OCTOPUS_MPRN }}
+          OCTOPUS_GAS_SERIAL: ${{ secrets.OCTOPUS_GAS_SERIAL }}
+        run: python approved_weekends.py
