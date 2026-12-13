@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: '3.x'
       - run: pip install -r requirements.txt && playwright install chromium
-      - name: Apply and verify reviewed tariffs
+      - name: Verify outstanding 7 November end date
         env:
           TADO_EMAIL: ${{ secrets.TADO_EMAIL }}
           TADO_PASSWORD: ${{ secrets.TADO_PASSWORD }}

@@ -9,10 +9,9 @@ import repair_tariff_boundary as boundary
 import sync_octopus_tado as sync
 
 PERIODS = [
-    ("2026-10-31", "2026-11-01", "11.4345", ("3126fd312955f0ed", "29cada462bd39233", "cfe3322913878b0d")),
     ("2026-11-07", "2026-11-08", "9.8595", ("9f4b1d0f5f9eeb19", "bc60187b05912000", "cbda45344c50ac6a")),
 ]
-BEFORE = "7dfbed851c279638545052aacca590e69c9059112f0d082549479f44454a789a"
+BEFORE = "847dcebe5d71ef2feff2773401d0423bf857d48a5e8bff41d96e8dc38b2eafc5"
 
 
 def ordered(rows):
@@ -58,6 +57,9 @@ def main():
         session.approved_payload = payload
         try:
             client._http.request(request)
+        except Exception:
+            # An ambiguous response must be resolved by reading, never replaying.
+            print("Checking saved outcome independently after unconfirmed response")
         finally:
             session.approved_url = None
         history = ordered(sync.get_tado_tariff_history(client))
