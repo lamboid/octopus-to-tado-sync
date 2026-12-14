@@ -64,4 +64,4 @@ jobs:
           OCTOPUS_ACCOUNT_NUMBER: ${{ secrets.OCTOPUS_ACCOUNT_NUMBER }}
           OCTOPUS_MPRN: ${{ secrets.OCTOPUS_MPRN }}
           OCTOPUS_GAS_SERIAL: ${{ secrets.OCTOPUS_GAS_SERIAL }}
-        run: python audit_tariffs.py
+        run: python preview_daily.py
