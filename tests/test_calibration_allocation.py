@@ -34,7 +34,7 @@ def readings():
     return items(usage), items(register)
 
 
-def calculate(intervals, cumulative, checkpoints=None):
+def calculate(intervals, cumulative, checkpoints=None, calibration_days=14):
     responses = [
         {
             "supplyPoint": {
@@ -47,7 +47,11 @@ def calculate(intervals, cumulative, checkpoints=None):
         probe, "graphql_request", side_effect=responses
     ):
         return get_calibrated_cumulative_delta(
-            "test", "test", checkpoints or [date(2026, 10, 25)], date(2026, 10, 27)
+            "test",
+            "test",
+            checkpoints or [date(2026, 10, 25)],
+            date(2026, 10, 27),
+            calibration_days=calibration_days,
         )
 
 
@@ -163,3 +167,11 @@ def test_three_day_reconciliation_rejects_incomplete_evidence(fault):
         intervals.append(intervals[0])
     with pytest.raises(RuntimeError):
         calculate(intervals, cumulative, checkpoints=[date(2026, 10, 18)])
+
+
+@pytest.mark.parametrize("window", [4, 5])
+def test_settled_group_can_straddle_start_but_padding_does_not_vote(window):
+    result = calculate(
+        *three_day_readings(), checkpoints=[date(2026, 10, 22)], calibration_days=window
+    )
+    assert result == (50, date(2026, 10, 27), Decimal("2"), window, date(2026, 10, 22))
