@@ -118,13 +118,17 @@ def reconcile_calibration_samples(samples, factor):
     return pairs, sorted(unresolved)
 
 
+class PendingAllocation(RuntimeError):
+    """Only the last two consumption days still have unmatched allocations."""
+
+
 def get_calibrated_cumulative_delta(
     api_key, mprn, checkpoint_dates, cutoff_date, calibration_days=14
 ):
     """Return a guarded physical-register delta from Octopus accumulation data."""
     query_start = min(
         min(checkpoint_dates) - timedelta(days=2),
-        cutoff_date - timedelta(days=calibration_days),
+        cutoff_date - timedelta(days=calibration_days + 3),
     )
     query_end = cutoff_date + timedelta(days=2)
     token = octopus_probe.obtain_token(api_key)
@@ -160,18 +164,25 @@ def get_calibrated_cumulative_delta(
         for sample in octopus_probe.accumulation_delta_samples(
             interval_readings, accumulation_readings
         )
-        if calibration_start
+        if calibration_start - timedelta(days=2)
         <= parse_api_date(sample["end_date"]) - timedelta(days=1)
         <= cutoff_date
     ]
-    ratios = [sample["ratio"] for sample in samples]
+    dates = [parse_api_date(s["end_date"]) - timedelta(days=1) for s in samples]
+    ratios = [s["ratio"] for s, day in zip(samples, dates) if day >= calibration_start]
     factor = octopus_probe.decimal_median(ratios)
     groups, unresolved = (
         reconcile_calibration_samples(samples, factor)
         if factor is not None and factor != 0
         else ([], [])
     )
-    independent_groups = len(samples) - sum(len(group) - 1 for group in groups)
+    # Earlier samples may complete an exact group crossing the window boundary.
+    # They cannot vote on the median or count toward the minimum evidence.
+    groups = [g for g in groups if dates[g[-1]] >= calibration_start]
+    unresolved = [i for i in unresolved if dates[i] >= calibration_start]
+    independent_groups = len(ratios) - sum(
+        sum(dates[i] >= calibration_start for i in group) - 1 for group in groups
+    )
     reasons = []
     if len(ratios) < 3:
         reasons.append("insufficient matched days (at least 3 required)")
@@ -212,6 +223,15 @@ def get_calibrated_cumulative_delta(
     for label, value in diagnostics:
         print(f"Calibration {label}: {value}")
     if reasons:
+        if (
+            len(reasons) == 1
+            and unresolved
+            and independent_groups >= 3
+            and all(dates[i] >= cutoff_date - timedelta(days=1) for i in unresolved)
+        ):
+            raise PendingAllocation(
+                "Calibration not stable: inconsistent ratios on recent days"
+            )
         raise RuntimeError(
             "Octopus cumulative calibration was not stable across at least 3 days: "
             + "; ".join(reasons)
@@ -889,12 +909,27 @@ def get_meter_reading_total_consumption(
             print(f"Using delta sync: checkpoint Tado reading was {checkpoint_value}")
 
             if meter_source == "calibrated-cumulative":
-                cumulative_update = get_calibrated_cumulative_delta(
-                    api_key,
-                    mprn,
-                    [parse_api_date(reading["date"]) for reading in readings],
-                    cutoff_date,
-                )
+                try:
+                    cumulative_update = get_calibrated_cumulative_delta(
+                        api_key,
+                        mprn,
+                        [parse_api_date(reading["date"]) for reading in readings],
+                        cutoff_date,
+                    )
+                except PendingAllocation:
+                    if cutoff_date - latest_tado_date > timedelta(days=2):
+                        raise
+                    message = "Meter deferred: waiting for recent Octopus allocations to settle"
+                    print(message)
+                    append_github_step_summary(
+                        "Meter sync",
+                        [
+                            ("Status", message),
+                            ("Latest saved date", latest_tado_date),
+                            ("Octopus cutoff", cutoff_date),
+                        ],
+                    )
+                    return None
                 if cumulative_update is None:
                     print(
                         "No newer calibrated Octopus cumulative reading is available. "

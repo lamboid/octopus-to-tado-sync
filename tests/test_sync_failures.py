@@ -8,6 +8,35 @@ import pytest
 import sync_octopus_tado as sync
 
 
+@pytest.mark.parametrize("lag,defers", [(1, True), (2, True), (3, False)])
+def test_recent_allocation_only_defers_for_a_bounded_checkpoint_lag(
+    monkeypatch, lag, defers
+):
+    from datetime import date, timedelta
+
+    cutoff = date(2026, 12, 12)
+    client = Mock()
+    client.get_eiq_meter_readings.return_value = {
+        "readings": [{"date": str(cutoff - timedelta(days=lag)), "reading": 1000}]
+    }
+    monkeypatch.setattr(
+        sync,
+        "get_calibrated_cumulative_delta",
+        Mock(side_effect=sync.PendingAllocation("pending")),
+    )
+    args = dict(
+        tado=client,
+        today=cutoff + timedelta(days=2),
+        meter_source="calibrated-cumulative",
+    )
+    if defers:
+        assert sync.get_meter_reading_total_consumption("k", "m", "s", **args) is None
+    else:
+        with pytest.raises(sync.PendingAllocation):
+            sync.get_meter_reading_total_consumption("k", "m", "s", **args)
+    client.set_eiq_meter_readings.assert_not_called()
+
+
 @pytest.mark.parametrize("account", ["A-TEST", None])
 def test_tariff_failure_propagates_after_meter_submission(
     monkeypatch, tmp_path, account
