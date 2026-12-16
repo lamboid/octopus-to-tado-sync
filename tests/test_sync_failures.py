@@ -37,17 +37,15 @@ def test_recent_allocation_only_defers_for_a_bounded_checkpoint_lag(
     client.set_eiq_meter_readings.assert_not_called()
 
 
-@pytest.mark.parametrize("account", ["A-TEST", None])
-def test_tariff_failure_propagates_after_meter_submission(
-    monkeypatch, tmp_path, account
-):
+@pytest.fixture
+def cli_args(monkeypatch):
     args = Namespace(
         tado_email="test",
         tado_password="test",
         octopus_api_key="test",
         mprn="test",
         gas_serial_number="test",
-        octopus_account_number=account,
+        octopus_account_number="A-TEST",
         octopus_consumption_unit="m3",
         tado_reading_unit="kwh",
         m3_to_kwh_factor=sync.DEFAULT_M3_TO_KWH_FACTOR,
@@ -57,6 +55,46 @@ def test_tariff_failure_propagates_after_meter_submission(
     )
     monkeypatch.setattr(sync, "parse_args", lambda: args)
     monkeypatch.setattr(sync, "tado_login", Mock(return_value=object()))
+    return args
+
+
+@pytest.mark.parametrize("tariffs_enabled", [False, True])
+@pytest.mark.parametrize("failure", [sync.MeterCalibrationError, sync.PendingAllocation])
+def test_blocked_calibration_only_runs_requested_tariffs(
+    monkeypatch, cli_args, tariffs_enabled, failure
+):
+    cli_args.update_tariff = tariffs_enabled
+    monkeypatch.setattr(
+        sync, "get_meter_reading_total_consumption", Mock(side_effect=failure("unstable"))
+    )
+    meter = Mock()
+    tariff = Mock()
+    monkeypatch.setattr(sync, "send_reading_to_tado_client", meter)
+    monkeypatch.setattr(sync, "sync_octopus_tariffs_to_tado", tariff)
+    with pytest.raises(failure, match="unstable"):
+        sync.main()
+    meter.assert_not_called()
+    assert tariff.call_count == int(tariffs_enabled)
+
+
+def test_tariff_rejection_remains_visible_after_calibration_failure(monkeypatch, cli_args):
+    meter = Mock(side_effect=sync.MeterCalibrationError("unstable"))
+    tariff = Mock(side_effect=ValueError("saved overlap"))
+    monkeypatch.setattr(sync, "get_meter_reading_total_consumption", meter)
+    monkeypatch.setattr(sync, "sync_octopus_tariffs_to_tado", tariff)
+    submit = Mock()
+    monkeypatch.setattr(sync, "send_reading_to_tado_client", submit)
+    with pytest.raises(RuntimeError, match="Tariff sync failed: saved overlap"):
+        sync.main()
+    submit.assert_not_called()
+    tariff.assert_called_once()
+
+
+@pytest.mark.parametrize("account", ["A-TEST", None])
+def test_tariff_failure_propagates_after_meter_submission(
+    monkeypatch, tmp_path, account, cli_args
+):
+    cli_args.octopus_account_number = account
     monkeypatch.setattr(
         sync,
         "get_meter_reading_total_consumption",

@@ -118,7 +118,11 @@ def reconcile_calibration_samples(samples, factor):
     return pairs, sorted(unresolved)
 
 
-class PendingAllocation(RuntimeError):
+class MeterCalibrationError(RuntimeError):
+    """Octopus evidence does not support submitting a cumulative meter reading."""
+
+
+class PendingAllocation(MeterCalibrationError):
     """Only the last two consumption days still have unmatched allocations."""
 
 
@@ -232,7 +236,7 @@ def get_calibrated_cumulative_delta(
             raise PendingAllocation(
                 "Calibration not stable: inconsistent ratios on recent days"
             )
-        raise RuntimeError(
+        raise MeterCalibrationError(
             "Octopus cumulative calibration was not stable across at least 3 days: "
             + "; ".join(reasons)
         )
@@ -245,7 +249,7 @@ def get_calibrated_cumulative_delta(
 
     available_dates = [day for day in by_date if day <= cutoff_date]
     if not available_dates:
-        raise RuntimeError("Octopus returned no cumulative data before the cutoff")
+        raise MeterCalibrationError("Octopus returned no cumulative data before the cutoff")
     reading_date = max(available_dates)
     # Only the closing register of a reconciled span has fully settled.
     shifted_dates = {
@@ -254,7 +258,7 @@ def get_calibrated_cumulative_delta(
         for i in group[:-1]
     }
     if reading_date in shifted_dates:
-        raise RuntimeError(
+        raise MeterCalibrationError(
             "Latest cumulative date is inside a reconciled allocation pair"
         )
     shared_dates = [
@@ -263,7 +267,7 @@ def get_calibrated_cumulative_delta(
         if day in by_date and day < reading_date and day not in shifted_dates
     ]
     if not shared_dates:
-        raise RuntimeError(
+        raise MeterCalibrationError(
             "Tado and Octopus have no shared cumulative checkpoint before the cutoff"
         )
     checkpoint_date = max(shared_dates)
@@ -272,7 +276,7 @@ def get_calibrated_cumulative_delta(
     latest = by_date[reading_date]
     aggregate_delta = Decimal(str(latest["value"])) - Decimal(str(checkpoint["value"]))
     if aggregate_delta <= 0:
-        raise RuntimeError("Octopus cumulative register did not increase")
+        raise MeterCalibrationError("Octopus cumulative register did not increase")
     if any(len(group) == 3 for group in groups):
         # Independently corroborate the complete proposed delta, including any
         # days outside the calibration window, before accepting a three-day shift.
@@ -282,13 +286,13 @@ def get_calibrated_cumulative_delta(
             if day is not None and checkpoint_date < day <= reading_date:
                 value = Decimal(str(reading["value"]))
                 if day in daily_usage or not value.is_finite() or value < 0:
-                    raise RuntimeError("Invalid or duplicate daily interval volume")
+                    raise MeterCalibrationError("Invalid or duplicate daily interval volume")
                 daily_usage[day] = value
         if (
             len(daily_usage) != (reading_date - checkpoint_date).days
             or sum(daily_usage.values()) * factor != aggregate_delta
         ):
-            raise RuntimeError(
+            raise MeterCalibrationError(
                 "Daily interval volumes do not confirm the complete register delta"
             )
     return (
@@ -1331,12 +1335,7 @@ def parse_args():
     return parser.parse_args()
 
 
-def main():
-    args = parse_args()
-
-    # First, authenticate with Tado to retrieve the last reading
-    tado = tado_login(args.tado_email, args.tado_password)
-
+def sync_meter(tado, args):
     consumption_multiplier = get_consumption_unit_multiplier(
         args.octopus_consumption_unit,
         args.tado_reading_unit,
@@ -1376,33 +1375,49 @@ def main():
         else:
             send_reading_to_tado_client(tado, consumption, reading_date)
 
-    if args.update_tariff:
-        if not args.octopus_account_number:
-            raise RuntimeError(
-                "--update-tariff was enabled but no Octopus account number was "
-                "provided. Set OCTOPUS_ACCOUNT_NUMBER or use "
-                "--octopus-account-number."
-            )
-        else:
-            try:
-                sync_octopus_tariffs_to_tado(
-                    tado,
-                    args.octopus_api_key,
-                    args.octopus_account_number,
-                    args.mprn,
-                    args.gas_serial_number,
+
+def sync_requested_tariff(tado, args):
+    if not args.update_tariff:
+        return
+    if not args.octopus_account_number:
+        raise RuntimeError(
+            "--update-tariff was enabled but no Octopus account number was "
+            "provided. Set OCTOPUS_ACCOUNT_NUMBER or use "
+            "--octopus-account-number."
+        )
+    try:
+        sync_octopus_tariffs_to_tado(
+            tado,
+            args.octopus_api_key,
+            args.octopus_account_number,
+            args.mprn,
+            args.gas_serial_number,
+        )
+    except Exception as e:
+        append_github_step_summary(
+            "Tado tariff sync",
+            [
+                (
+                    "Status",
+                    "Failed; any earlier meter submission is not rolled back",
                 )
-            except Exception as e:
-                append_github_step_summary(
-                    "Tado tariff sync",
-                    [
-                        (
-                            "Status",
-                            "Failed; any earlier meter submission is not rolled back",
-                        )
-                    ],
-                )
-                raise RuntimeError(f"Tariff sync failed: {e}") from e
+            ],
+        )
+        raise RuntimeError(f"Tariff sync failed: {e}") from e
+
+
+def main():
+    args = parse_args()
+    tado = tado_login(args.tado_email, args.tado_password)
+    try:
+        sync_meter(tado, args)
+    except MeterCalibrationError as error:
+        append_github_step_summary(
+            "Meter sync", [("Status", "Blocked by calibration"), ("Reason", str(error))]
+        )
+        sync_requested_tariff(tado, args)
+        raise
+    sync_requested_tariff(tado, args)
 
 
 if __name__ == "__main__":
