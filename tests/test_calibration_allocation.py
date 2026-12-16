@@ -8,6 +8,7 @@ import pytest
 
 import check_octopus_kwh as probe
 from sync_octopus_tado import (
+    MeterCalibrationError,
     get_calibrated_cumulative_delta,
     reconcile_calibration_samples,
 )
@@ -79,7 +80,7 @@ def test_no_safe_checkpoint_stops_submission():
 def test_small_uncancelled_difference_still_fails():
     intervals, cumulative = readings()
     cumulative[-1]["value"] = "41.007"
-    with pytest.raises(RuntimeError, match="inconsistent ratios"):
+    with pytest.raises(MeterCalibrationError, match="inconsistent ratios"):
         calculate(intervals, cumulative)
 
 
