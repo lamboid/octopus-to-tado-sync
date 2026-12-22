@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       tariff_audit:
-        description: Audit saved Tado gas tariffs against Octopus (no data writes)
+        description: Unused for this isolated read-only settlement investigation
         required: false
         default: false
         type: boolean
       days:
-        description: Number of recent days to compare
+        description: Unused for fixed historical incident window
         required: true
-        default: '7'
+        default: '30'
         type: choice
         options:
           - '3'
@@ -23,45 +23,103 @@ permissions:
   contents: read
 
 jobs:
-  check_octopus_kwh:
+  settlement_diagnostic:
+    if: github.ref == 'refs/heads/investigation/readonly-settlement-20261222'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.x'
-
-      - name: Install dependency
-        if: ${{ !inputs.tariff_audit }}
-        run: python -m pip install requests==2.32.5
-
-      - name: Install tariff audit dependencies
-        if: ${{ inputs.tariff_audit }}
-        run: |
-          pip install -r requirements.txt
-          playwright install chromium
-
-      - name: Compare Octopus kWh and m³ readings
-        if: ${{ !inputs.tariff_audit }}
-        run: |
-          python check_octopus_kwh.py \
-            --api-key "${{ secrets.OCTOPUS_API_KEY }}" \
-            --mprn "${{ secrets.OCTOPUS_MPRN }}" \
-            --gas-serial-number "${{ secrets.OCTOPUS_GAS_SERIAL }}" \
-            --account-number "${{ secrets.OCTOPUS_ACCOUNT_NUMBER }}" \
-            --days "${{ inputs.days }}"
-
-      - name: Read-only Tado tariff repair audit
-        if: ${{ inputs.tariff_audit }}
+      - run: python -m pip install requests==2.32.5
+      - name: Check exact settlement (no Tado credentials or writes)
         env:
-          TADO_EMAIL: ${{ secrets.TADO_EMAIL }}
-          TADO_PASSWORD: ${{ secrets.TADO_PASSWORD }}
           OCTOPUS_API_KEY: ${{ secrets.OCTOPUS_API_KEY }}
-          OCTOPUS_ACCOUNT_NUMBER: ${{ secrets.OCTOPUS_ACCOUNT_NUMBER }}
           OCTOPUS_MPRN: ${{ secrets.OCTOPUS_MPRN }}
-          OCTOPUS_GAS_SERIAL: ${{ secrets.OCTOPUS_GAS_SERIAL }}
-        run: python audit_tariffs.py
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          from datetime import date, datetime, timedelta
+          from decimal import Decimal
+          import check_octopus_kwh as probe
+
+          def daily_map(readings):
+              result = {}
+              for reading in readings:
+                  timestamp = reading.get("intervalEnd")
+                  if not timestamp:
+                      raise ValueError("missing interval end")
+                  day = datetime.fromisoformat(timestamp.replace("Z", "+00:00")).date()
+                  value = Decimal(str(reading["value"]))
+                  if day in result or not value.is_finite() or value < 0:
+                      raise ValueError("invalid or duplicate sample")
+                  result[day] = value
+              return result
+
+          def span_days(start, end):
+              return [start + timedelta(days=i) for i in range((end-start).days+1)]
+
+          def main():
+              token = probe.obtain_token(os.environ["OCTOPUS_API_KEY"])
+              params = {
+                  "mprn": os.environ["OCTOPUS_MPRN"],
+                  "start": "2026-12-01T00:00:00+00:00",
+                  "end": "2026-12-22T00:00:00+00:00",
+              }
+              raw_interval = probe.graphql_request(probe.READINGS_QUERY, params, token)
+              raw_cumulative = probe.graphql_request(probe.ACCUMULATION_QUERY, params, token)
+              usage = daily_map(probe.extract_readings(raw_interval["supplyPoint"], "m3"))
+              register = daily_map(probe.extract_readings(raw_cumulative["supplyPoint"], "accumulation"))
+              day = timedelta(days=1)
+              matched = {}
+              for end in sorted(set(usage) & set(register)):
+                  if end-day not in register or usage[end] <= 0:
+                      continue
+                  delta = register[end] - register[end-day]
+                  if delta <= 0:
+                      continue
+                  matched[end] = (delta, usage[end])
+              window = span_days(date(2026, 12, 8), date(2026, 12, 21))
+              ratios = [matched[d][0]/matched[d][1] for d in window if d in matched]
+              factor = probe.decimal_median(ratios)
+              if not factor or factor <= 0 or len(ratios) < 3:
+                  raise ValueError("insufficient calibration")
+              residual = {d: delta - factor * volume for d,(delta,volume) in matched.items()}
+              print("Read-only diagnostic; no consumption quantities, register values or identifiers logged.")
+              print("Window complete:", len(ratios) == len(window))
+              print("Median agrees with previously observed factor:", factor == Decimal("2"))
+              start = date(2026, 12, 13)
+              stop = date(2026, 12, 17)
+              incident = span_days(start, stop)
+              print("All five incident days present:", all(d in residual for d in incident))
+              if all(d in residual for d in incident):
+                  print("Five-day incident settles exactly:", sum(residual[d] for d in incident) == 0)
+                  print("Interior prefix settlements:", [i for i in range(1,len(incident)) if sum(residual[d] for d in incident[:i]) == 0])
+              for first in sorted(residual):
+                  for length in range(2,8):
+                      group = [first+i*day for i in range(length)]
+                      if not all(d in residual for d in group):
+                          continue
+                      if not any(start <= d <= stop for d in group):
+                          continue
+                      if not residual[group[0]] or not residual[group[-1]]:
+                          continue
+                      if sum(residual[d] for d in group) == 0:
+                          print("Exactly cancelling candidate (interval ends):", group[0], group[-1])
+              for anchor in (date(2026,12,11),date(2026,12,12)):
+                  for end in (date(2026,12,18),date(2026,12,19),date(2026,12,20),date(2026,12,21)):
+                      dates = span_days(anchor+day,end)
+                      complete = anchor in register and end in register and all(d in usage for d in dates)
+                      equal = complete and register[end] > register[anchor] and (register[end]-register[anchor]) == factor * sum(usage[d] for d in dates)
+                      print("Whole-period check (interval ends):", anchor, end, "complete:", complete, "exact:", equal)
+
+          try:
+              main()
+          except Exception:
+              print("Diagnostic failed closed; no raw exception or household data logged.")
+              sys.exit(1)
+          PY
