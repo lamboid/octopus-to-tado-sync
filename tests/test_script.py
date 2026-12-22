@@ -361,6 +361,9 @@ def test_meter_sync_recovers_flat_streak_from_last_changed_reading(mock_get):
 def test_send_reading_to_tado_client_uses_source_cutoff_date():
     mock_tado = MagicMock()
     mock_tado.set_eiq_meter_readings.return_value = {"status": "success"}
+    mock_tado.get_eiq_meter_readings.return_value = {
+        "readings": [{"reading": 3862, "date": "2026-08-24"}]
+    }
 
     send_reading_to_tado_client(mock_tado, 3861.5, date(2026, 8, 24))
 
@@ -630,3 +633,14 @@ def test_parse_args_update_tariff_flag():
     assert args.octopus_consumption_unit == "m3"
     assert args.tado_reading_unit == "kwh"
     assert args.m3_to_kwh_factor == DEFAULT_M3_TO_KWH_FACTOR
+
+
+def test_submission_without_matching_readback_fails_without_retry():
+    mock_tado = MagicMock()
+    mock_tado.set_eiq_meter_readings.return_value = {"status": "success"}
+    mock_tado.get_eiq_meter_readings.return_value = {
+        "readings": [{"reading": 3861, "date": "2026-08-24"}]
+    }
+    with pytest.raises(RuntimeError, match="could not be verified"):
+        send_reading_to_tado_client(mock_tado, 3861.5, date(2026, 8, 24))
+    mock_tado.set_eiq_meter_readings.assert_called_once()
