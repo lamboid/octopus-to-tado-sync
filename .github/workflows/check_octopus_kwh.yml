@@ -35,12 +35,12 @@ jobs:
         with:
           python-version: '3.x'
       - run: python -m pip install requests==2.32.5
-      - name: Check exact settlement (no Tado credentials or writes)
+      - name: Check settlement and whole-period corroboration (status only; all process output suppressed)
         env:
           OCTOPUS_API_KEY: ${{ secrets.OCTOPUS_API_KEY }}
           OCTOPUS_MPRN: ${{ secrets.OCTOPUS_MPRN }}
         run: |
-          python - <<'PY'
+          python - <<'PY' >/dev/null 2>&1
           import os
           import sys
           from datetime import date, datetime, timedelta
@@ -89,37 +89,27 @@ jobs:
               if not factor or factor <= 0 or len(ratios) < 3:
                   raise ValueError("insufficient calibration")
               residual = {d: delta - factor * volume for d,(delta,volume) in matched.items()}
-              print("Read-only diagnostic; no consumption quantities, register values or identifiers logged.")
-              print("Window complete:", len(ratios) == len(window))
-              print("Median agrees with previously observed factor:", factor == Decimal("2"))
-              start = date(2026, 12, 13)
-              stop = date(2026, 12, 17)
-              incident = span_days(start, stop)
-              print("All five incident days present:", all(d in residual for d in incident))
-              if all(d in residual for d in incident):
-                  print("Five-day incident settles exactly:", sum(residual[d] for d in incident) == 0)
-                  print("Interior prefix settlements:", [i for i in range(1,len(incident)) if sum(residual[d] for d in incident[:i]) == 0])
-              for first in sorted(residual):
-                  for length in range(2,8):
-                      group = [first+i*day for i in range(length)]
-                      if not all(d in residual for d in group):
-                          continue
-                      if not any(start <= d <= stop for d in group):
-                          continue
-                      if not residual[group[0]] or not residual[group[-1]]:
-                          continue
-                      if sum(residual[d] for d in group) == 0:
-                          print("Exactly cancelling candidate (interval ends):", group[0], group[-1])
-              for anchor in (date(2026,12,11),date(2026,12,12)):
-                  for end in (date(2026,12,18),date(2026,12,19),date(2026,12,20),date(2026,12,21)):
-                      dates = span_days(anchor+day,end)
-                      complete = anchor in register and end in register and all(d in usage for d in dates)
-                      equal = complete and register[end] > register[anchor] and (register[end]-register[anchor]) == factor * sum(usage[d] for d in dates)
-                      print("Whole-period check (interval ends):", anchor, end, "complete:", complete, "exact:", equal)
+              incident = span_days(date(2026, 12, 13), date(2026, 12, 17))
+              if len(ratios) != len(window) or factor != Decimal("2"):
+                  return False
+              if not all(d in residual for d in incident):
+                  return False
+              if not residual[incident[0]] or not residual[incident[-1]]:
+                  return False
+              if sum(residual[d] for d in incident) != 0:
+                  return False
+              if any(sum(residual[d] for d in incident[:i]) == 0 for i in range(1,len(incident))):
+                  return False
+              anchor = date(2026,12,12)
+              end = date(2026,12,21)
+              dates = span_days(anchor+day,end)
+              if anchor not in register or end not in register or not all(d in usage for d in dates):
+                  return False
+              return register[end] > register[anchor] and (register[end]-register[anchor]) == factor * sum(usage[d] for d in dates)
 
           try:
-              main()
+              passed = main()
           except Exception:
-              print("Diagnostic failed closed; no raw exception or household data logged.")
-              sys.exit(1)
+              passed = False
+          sys.exit(0 if passed else 1)
           PY
