@@ -132,7 +132,13 @@ def reconcile_calibration_samples(samples, factor):
             if any(b - a != timedelta(days=1) for a, b in zip(days, days[1:])):
                 continue
             errors = [samples[i]["delta"] - factor * samples[i]["usage"] for i in group]
-            if not errors[0] or not errors[-1] or sum(errors) != 0:
+            # Require genuinely displaced endpoints. Do not extend a failed
+            # shorter settlement using a tiny, within-tolerance remainder.
+            if (
+                abs(samples[group[0]]["ratio"] - factor) <= Decimal("0.01")
+                or abs(samples[group[-1]]["ratio"] - factor) <= Decimal("0.01")
+                or sum(errors) != 0
+            ):
                 continue
             if any(sum(errors[:i]) == 0 for i in range(1, length)):
                 continue
