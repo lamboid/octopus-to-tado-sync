@@ -2,7 +2,7 @@ import argparse
 import asyncio
 import os
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from urllib.parse import quote, urlencode
 
 import requests
@@ -15,6 +15,7 @@ from requests.auth import HTTPBasicAuth
 import check_octopus_kwh as octopus_probe
 
 DEFAULT_M3_TO_KWH_FACTOR = 11.1868
+MAX_ALLOCATION_DAYS = 5
 
 
 class TadoLoginSession(requests.Session):
@@ -70,7 +71,7 @@ def accumulation_effective_date(reading):
 
 
 def reconcile_calibration_samples(samples, factor):
-    """Reconcile adjacent pairs first, then unambiguous exact three-day shifts."""
+    """Reconcile exact adjacent settlements, without accepting overlapping spans."""
     pairs = []
     used = set()
     unresolved = []
@@ -114,6 +115,38 @@ def reconcile_calibration_samples(samples, factor):
         if any(set(group).intersection(other) for other in triples if other != group):
             continue
         pairs.append(group)
+        used.update(group)
+        unresolved.difference_update(group)
+
+    # Longer allocations must settle exactly, have no previously settled
+    # interior boundary, and be unambiguous. Do not absorb an ambiguous triple.
+    longer = []
+    for length in range(4, MAX_ALLOCATION_DAYS + 1):
+        for first in range(len(samples) - length + 1):
+            group = tuple(range(first, first + length))
+            if used.intersection(group) or not unresolved.intersection(group):
+                continue
+            if any(set(group).intersection(triple) for triple in triples):
+                continue
+            days = [parse_api_date(samples[i]["end_date"]) for i in group]
+            if any(b - a != timedelta(days=1) for a, b in zip(days, days[1:])):
+                continue
+            errors = [samples[i]["delta"] - factor * samples[i]["usage"] for i in group]
+            # Require genuinely displaced endpoints. Do not extend a failed
+            # shorter settlement using a tiny, within-tolerance remainder.
+            if (
+                abs(samples[group[0]]["ratio"] - factor) <= Decimal("0.01")
+                or abs(samples[group[-1]]["ratio"] - factor) <= Decimal("0.01")
+                or sum(errors) != 0
+            ):
+                continue
+            if any(sum(errors[:i]) == 0 for i in range(1, length)):
+                continue
+            longer.append(group)
+    for group in longer:
+        if any(set(group).intersection(other) for other in longer if other != group):
+            continue
+        pairs.append(group)
         unresolved.difference_update(group)
     return pairs, sorted(unresolved)
 
@@ -132,7 +165,7 @@ def get_calibrated_cumulative_delta(
     """Return a guarded physical-register delta from Octopus accumulation data."""
     query_start = min(
         min(checkpoint_dates) - timedelta(days=2),
-        cutoff_date - timedelta(days=calibration_days + 3),
+        cutoff_date - timedelta(days=calibration_days + MAX_ALLOCATION_DAYS),
     )
     query_end = cutoff_date + timedelta(days=2)
     token = octopus_probe.obtain_token(api_key)
@@ -163,12 +196,31 @@ def get_calibrated_cumulative_delta(
         accumulation_supply, "accumulation"
     )
     calibration_start = cutoff_date - timedelta(days=calibration_days - 1)
+    # Reject ambiguous or invalid source dates before the sample builder can
+    # silently coalesce duplicates. Preserve missing-register-day handling.
+    for readings in (interval_readings, accumulation_readings):
+        seen = set()
+        for reading in readings:
+            day = accumulation_effective_date(reading)
+            if (
+                day is None
+                or day < calibration_start - timedelta(days=MAX_ALLOCATION_DAYS)
+                or day > cutoff_date
+            ):
+                continue
+            try:
+                value = Decimal(str(reading["value"]))
+            except (KeyError, InvalidOperation, TypeError, ValueError):
+                raise MeterCalibrationError("Invalid daily source reading") from None
+            if day in seen or not value.is_finite() or value < 0:
+                raise MeterCalibrationError("Invalid or duplicate daily source reading")
+            seen.add(day)
     samples = [
         sample
         for sample in octopus_probe.accumulation_delta_samples(
             interval_readings, accumulation_readings
         )
-        if calibration_start - timedelta(days=2)
+        if calibration_start - timedelta(days=MAX_ALLOCATION_DAYS - 1)
         <= parse_api_date(sample["end_date"]) - timedelta(days=1)
         <= cutoff_date
     ]
@@ -242,9 +294,12 @@ def get_calibrated_cumulative_delta(
         )
 
     by_date = {}
+    duplicate_dates = set()
     for reading in accumulation_readings:
         effective_date = accumulation_effective_date(reading)
         if effective_date is not None:
+            if effective_date in by_date:
+                duplicate_dates.add(effective_date)
             by_date[effective_date] = reading
 
     available_dates = [day for day in by_date if day <= cutoff_date]
@@ -259,7 +314,7 @@ def get_calibrated_cumulative_delta(
     }
     if reading_date in shifted_dates:
         raise MeterCalibrationError(
-            "Latest cumulative date is inside a reconciled allocation pair"
+            "Latest cumulative date is inside a reconciled allocation group"
         )
     shared_dates = [
         day
@@ -272,14 +327,16 @@ def get_calibrated_cumulative_delta(
         )
     checkpoint_date = max(shared_dates)
     checkpoint = by_date[checkpoint_date]
+    if any(checkpoint_date <= day <= reading_date for day in duplicate_dates):
+        raise MeterCalibrationError("Ambiguous cumulative register dates")
 
     latest = by_date[reading_date]
     aggregate_delta = Decimal(str(latest["value"])) - Decimal(str(checkpoint["value"]))
     if aggregate_delta <= 0:
         raise MeterCalibrationError("Octopus cumulative register did not increase")
-    if any(len(group) == 3 for group in groups):
-        # Independently corroborate the complete proposed delta, including any
-        # days outside the calibration window, before accepting a three-day shift.
+    if any(len(group) >= 3 for group in groups) or checkpoint_date < calibration_start:
+        # Independently corroborate the complete proposed delta, including days
+        # outside the calibration window. Old shifts cannot simply age out.
         daily_usage = {}
         for reading in interval_readings:
             day = accumulation_effective_date(reading)
@@ -971,6 +1028,8 @@ def get_meter_reading_total_consumption(
                     )
                 consumption_delta = raw_consumption_delta * consumption_multiplier
                 total_consumption = checkpoint_value + consumption_delta
+                if not stale_preview and total_consumption < float(readings[0]["reading"]):
+                    raise MeterCalibrationError("Proposed cumulative reading would decrease")
                 print(
                     "Using calibrated Octopus cumulative register delta: "
                     f"{raw_consumption_delta} {source_unit}"
@@ -1080,7 +1139,7 @@ def get_meter_reading_total_consumption(
                 ("Octopus API queried", "No"),
             ],
         )
-        return None
+        raise MeterCalibrationError("No Tado checkpoint available for cumulative sync")
 
     print(
         "No previous Tado reading found, falling back to last 3 years of Octopus data"
@@ -1244,13 +1303,23 @@ def send_reading_to_tado_client(tado, reading, reading_date=None):
     if reading_date is not None:
         payload["date"] = format_api_date(reading_date)
 
-    result = call_tado_method(
+    call_tado_method(
         tado,
         "set_eiq_meter_readings",
         "setEIQMeterReadings",
         **payload,
     )
-    print(result)
+    # Never retry the write. Confirm the new date and exact rounded value by
+    # reading back from Tado, so an HTTP response alone cannot count as success.
+    if reading_date is not None:
+        saved = get_tado_meter_readings(tado)
+        if not any(
+            parse_api_date(item["date"]) == parse_api_date(reading_date)
+            and Decimal(str(item["reading"])) == Decimal(payload["reading"])
+            for item in saved
+        ):
+            raise RuntimeError("Tado meter submission could not be verified")
+    print("Tado meter submission confirmed")
     append_github_step_summary(
         "Tado submission",
         [
@@ -1372,8 +1441,11 @@ def sync_meter(tado, args):
                     ("Reading date", reading_date),
                 ],
             )
+            return "dry-run"
         else:
             send_reading_to_tado_client(tado, consumption, reading_date)
+            return "submitted"
+    return "no-new-reading"
 
 
 def sync_requested_tariff(tado, args):
@@ -1410,7 +1482,7 @@ def main():
     args = parse_args()
     tado = tado_login(args.tado_email, args.tado_password)
     try:
-        sync_meter(tado, args)
+        meter_status = sync_meter(tado, args)
     except MeterCalibrationError as error:
         append_github_step_summary(
             "Meter sync", [("Status", "Blocked by calibration"), ("Reason", str(error))]
@@ -1418,6 +1490,7 @@ def main():
         sync_requested_tariff(tado, args)
         raise
     sync_requested_tariff(tado, args)
+    return meter_status
 
 
 if __name__ == "__main__":

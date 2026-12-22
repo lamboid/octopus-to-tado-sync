@@ -6,6 +6,9 @@ on:
     # Runs every day at 6pm UTC
     - cron: '30 18 * * *'
 
+permissions:
+  contents: read
+
 concurrency:
   group: tado-octopus-sync
   cancel-in-progress: false
@@ -17,6 +20,8 @@ jobs:
     steps:
     - name: Checkout code
       uses: actions/checkout@v6
+      with:
+        persist-credentials: false
 
     - name: Set up Python
       uses: actions/setup-python@v6
@@ -32,16 +37,41 @@ jobs:
       run: |
         playwright install
 
-    - name: Run Python script
+    - name: Run Python script (public log contains status only)
+      env:
+        TADO_EMAIL: ${{ secrets.TADO_EMAIL }}
+        TADO_PASSWORD: ${{ secrets.TADO_PASSWORD }}
+        OCTOPUS_MPRN: ${{ secrets.OCTOPUS_MPRN }}
+        OCTOPUS_GAS_SERIAL: ${{ secrets.OCTOPUS_GAS_SERIAL }}
+        OCTOPUS_API_KEY: ${{ secrets.OCTOPUS_API_KEY }}
+        OCTOPUS_ACCOUNT_NUMBER: ${{ secrets.OCTOPUS_ACCOUNT_NUMBER }}
       run: |
-        python sync_octopus_tado.py \
-          --tado-email "${{ secrets.TADO_EMAIL }}" \
-          --tado-password "${{ secrets.TADO_PASSWORD }}" \
-          --mprn "${{ secrets.OCTOPUS_MPRN }}" \
-          --gas-serial-number "${{ secrets.OCTOPUS_GAS_SERIAL }}" \
-          --octopus-api-key "${{ secrets.OCTOPUS_API_KEY }}" \
-          --octopus-account-number "${{ secrets.OCTOPUS_ACCOUNT_NUMBER }}" \
+        # Keep only allowlisted status in this public repository's logs.
+        set +e
+        env -u GITHUB_STEP_SUMMARY python -c '
+        import sys
+        import sync_octopus_tado as sync
+        try:
+            result = sync.main()
+        except sync.MeterCalibrationError:
+            sys.exit(4)
+        sys.exit(0 if result == "submitted" else 3)
+        ' \
+          --tado-email "$TADO_EMAIL" \
+          --tado-password "$TADO_PASSWORD" \
+          --mprn "$OCTOPUS_MPRN" \
+          --gas-serial-number "$OCTOPUS_GAS_SERIAL" \
+          --octopus-api-key "$OCTOPUS_API_KEY" \
+          --octopus-account-number "$OCTOPUS_ACCOUNT_NUMBER" \
           --octopus-consumption-unit m3 \
           --tado-reading-unit kwh \
           --meter-source calibrated-cumulative \
-          --update-tariff
+          --update-tariff >/dev/null 2>&1
+        code=$?
+        set -e
+        case "$code" in
+          0) echo "New meter reading saved and verified; tariff sync successful." ;;
+          3) echo "No new settled meter reading submitted; tariff sync successful." ;;
+          4) echo "Meter calibration or checkpoint blocked; tariff sync attempted."; exit 1 ;;
+          *) echo "Sync failed; check privately before retrying any writes."; exit 1 ;;
+        esac

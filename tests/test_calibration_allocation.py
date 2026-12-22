@@ -176,3 +176,55 @@ def test_settled_group_can_straddle_start_but_padding_does_not_vote(window):
         *three_day_readings(), checkpoints=[date(2026, 10, 22)], calibration_days=window
     )
     assert result == (50, date(2026, 10, 27), Decimal("2"), window, date(2026, 10, 22))
+
+
+def five_day_readings():
+    # Synthetic mixed-sign settlement, not household usage.
+    intervals = []
+    cumulative = [{"intervalEnd": "2026-10-15", "value": "100"}]
+    value = Decimal("100")
+    offsets = {21: "-0.3", 22: "0.1", 23: "-0.4", 24: "0.2", 25: "0.4"}
+    for day in range(16, 29):
+        end = f"2026-10-{day}"
+        intervals.append({"intervalEnd": end, "value": "10"})
+        value += 20 + Decimal(offsets.get(day, "0"))
+        cumulative.append({"intervalEnd": end, "value": str(value)})
+    return intervals, cumulative
+
+
+def test_five_day_mixed_sign_settlement_uses_safe_checkpoint(capsys):
+    result = calculate(
+        *five_day_readings(), checkpoints=[date(2026, 10, 23), date(2026, 10, 19)]
+    )
+    assert result == (80, date(2026, 10, 27), Decimal("2"), 13, date(2026, 10, 19))
+    assert "Independent calibration groups: 9" in capsys.readouterr().out
+
+
+def test_five_day_group_crosses_window_start_without_padding_votes():
+    result = calculate(
+        *five_day_readings(), checkpoints=[date(2026, 10, 19)], calibration_days=4
+    )
+    assert result == (80, date(2026, 10, 27), Decimal("2"), 4, date(2026, 10, 19))
+
+
+@pytest.mark.parametrize("fault", ["nonzero", "gap", "duplicate", "wrong_total", "partial"])
+def test_five_day_settlement_requires_complete_exact_evidence(fault):
+    intervals, cumulative = five_day_readings()
+    if fault == "nonzero":
+        for reading in cumulative[10:]:
+            reading["value"] = str(Decimal(reading["value"]) + Decimal("0.001"))
+    elif fault == "gap":
+        del intervals[7]
+    elif fault == "duplicate":
+        intervals.append(dict(intervals[5]))
+    elif fault == "wrong_total":
+        intervals[4]["value"] = "10.001"
+    else:
+        cumulative = cumulative[:9]
+    with pytest.raises(RuntimeError):
+        calculate(intervals, cumulative, checkpoints=[date(2026, 10, 14)])
+
+
+def test_five_day_settlement_cannot_use_interior_checkpoint():
+    with pytest.raises(MeterCalibrationError, match="no shared cumulative checkpoint"):
+        calculate(*five_day_readings(), checkpoints=[date(2026, 10, 23)])
