@@ -154,6 +154,10 @@ def reconcile_calibration_samples(samples, factor):
 class MeterCalibrationError(RuntimeError):
     """Octopus evidence does not support submitting a cumulative meter reading."""
 
+    def __init__(self, *args, reason=None):
+        super().__init__(*args)
+        self.reason = reason
+
 
 class PendingAllocation(MeterCalibrationError):
     """Only the last two consumption days still have unmatched allocations."""
@@ -211,9 +215,14 @@ def get_calibrated_cumulative_delta(
             try:
                 value = Decimal(str(reading["value"]))
             except (KeyError, InvalidOperation, TypeError, ValueError):
-                raise MeterCalibrationError("Invalid daily source reading") from None
+                raise MeterCalibrationError(
+                    "Invalid daily source reading", reason="source-invalid"
+                ) from None
             if day in seen or not value.is_finite() or value < 0:
-                raise MeterCalibrationError("Invalid or duplicate daily source reading")
+                raise MeterCalibrationError(
+                    "Invalid or duplicate daily source reading",
+                    reason="source-duplicate",
+                )
             seen.add(day)
     samples = [
         sample
@@ -290,7 +299,8 @@ def get_calibrated_cumulative_delta(
             )
         raise MeterCalibrationError(
             "Octopus cumulative calibration was not stable across at least 3 days: "
-            + "; ".join(reasons)
+            + "; ".join(reasons),
+            reason="unstable",
         )
 
     by_date = {}
@@ -304,7 +314,10 @@ def get_calibrated_cumulative_delta(
 
     available_dates = [day for day in by_date if day <= cutoff_date]
     if not available_dates:
-        raise MeterCalibrationError("Octopus returned no cumulative data before the cutoff")
+        raise MeterCalibrationError(
+            "Octopus returned no cumulative data before the cutoff",
+            reason="no-register",
+        )
     reading_date = max(available_dates)
     # Only the closing register of a reconciled span has fully settled.
     shifted_dates = {
@@ -314,7 +327,8 @@ def get_calibrated_cumulative_delta(
     }
     if reading_date in shifted_dates:
         raise MeterCalibrationError(
-            "Latest cumulative date is inside a reconciled allocation group"
+            "Latest cumulative date is inside a reconciled allocation group",
+            reason="allocation-group",
         )
     shared_dates = [
         day
@@ -323,17 +337,22 @@ def get_calibrated_cumulative_delta(
     ]
     if not shared_dates:
         raise MeterCalibrationError(
-            "Tado and Octopus have no shared cumulative checkpoint before the cutoff"
+            "Tado and Octopus have no shared cumulative checkpoint before the cutoff",
+            reason="no-common-date",
         )
     checkpoint_date = max(shared_dates)
     checkpoint = by_date[checkpoint_date]
     if any(checkpoint_date <= day <= reading_date for day in duplicate_dates):
-        raise MeterCalibrationError("Ambiguous cumulative register dates")
+        raise MeterCalibrationError(
+            "Ambiguous cumulative register dates", reason="ambiguous"
+        )
 
     latest = by_date[reading_date]
     aggregate_delta = Decimal(str(latest["value"])) - Decimal(str(checkpoint["value"]))
     if aggregate_delta <= 0:
-        raise MeterCalibrationError("Octopus cumulative register did not increase")
+        raise MeterCalibrationError(
+            "Octopus cumulative register did not increase", reason="not-increasing"
+        )
     if any(len(group) >= 3 for group in groups) or checkpoint_date < calibration_start:
         # Independently corroborate the complete proposed delta, including days
         # outside the calibration window. Old shifts cannot simply age out.
@@ -343,14 +362,18 @@ def get_calibrated_cumulative_delta(
             if day is not None and checkpoint_date < day <= reading_date:
                 value = Decimal(str(reading["value"]))
                 if day in daily_usage or not value.is_finite() or value < 0:
-                    raise MeterCalibrationError("Invalid or duplicate daily interval volume")
+                    raise MeterCalibrationError(
+                        "Invalid or duplicate daily interval volume",
+                        reason="interval-invalid",
+                    )
                 daily_usage[day] = value
         if (
             len(daily_usage) != (reading_date - checkpoint_date).days
             or sum(daily_usage.values()) * factor != aggregate_delta
         ):
             raise MeterCalibrationError(
-                "Daily interval volumes do not confirm the complete register delta"
+                "Daily interval volumes do not confirm the complete register delta",
+                reason="interval-mismatch",
             )
     return (
         float(aggregate_delta / factor),
@@ -1037,8 +1060,12 @@ def get_meter_reading_total_consumption(
                     )
                 consumption_delta = raw_consumption_delta * consumption_multiplier
                 total_consumption = checkpoint_value + consumption_delta
-                if not stale_preview and total_consumption < float(readings[0]["reading"]):
-                    raise MeterCalibrationError("Proposed cumulative reading would decrease")
+                if not stale_preview and total_consumption < float(
+                    readings[0]["reading"]
+                ):
+                    raise MeterCalibrationError(
+                        "Proposed cumulative reading would decrease", reason="decrease"
+                    )
                 print(
                     "Using calibrated Octopus cumulative register delta: "
                     f"{raw_consumption_delta} {source_unit}"
@@ -1148,7 +1175,9 @@ def get_meter_reading_total_consumption(
                 ("Octopus API queried", "No"),
             ],
         )
-        raise MeterCalibrationError("No Tado checkpoint available for cumulative sync")
+        raise MeterCalibrationError(
+            "No Tado checkpoint available for cumulative sync", reason="no-checkpoint"
+        )
 
     print(
         "No previous Tado reading found, falling back to last 3 years of Octopus data"
