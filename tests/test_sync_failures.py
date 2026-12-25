@@ -130,3 +130,51 @@ def test_rate_failure_identifies_public_tariff_not_account(monkeypatch):
         sync.get_octopus_standard_unit_rates(
             "private-api-key", "TEST-PRODUCT", "G-1R-TEST-PRODUCT-J"
         )
+
+
+@pytest.mark.parametrize(
+    "lag, result, expected, code",
+    [
+        (0, None, "cutoff-covered", 10),
+        (1, sync.PendingAllocation("pending"), "allocation-pending", 11),
+        (1, None, "no-new-register", 12),
+        (1, "covered", "register-covered", 13),
+    ],
+)
+def test_scheduled_reasons(monkeypatch, cli_args, lag, result, expected, code):
+    from datetime import date, timedelta
+    from pathlib import Path
+    from textwrap import dedent
+
+    current = date.today() - timedelta(days=2 + lag)
+    saved = [{"date": str(current), "reading": 1000}]
+    monkeypatch.setattr(sync, "get_tado_meter_readings", Mock(return_value=saved))
+    if result == "covered":
+        result = (0, current, 1, 3, current)
+    calc = Mock(return_value=result)
+    if isinstance(result, Exception):
+        calc.side_effect = result
+    monkeypatch.setattr(sync, "get_calibrated_cumulative_delta", calc)
+    meter, tariff = Mock(), Mock()
+    monkeypatch.setattr(sync, "send_reading_to_tado_client", meter)
+    monkeypatch.setattr(sync, "sync_octopus_tariffs_to_tado", tariff)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    assert sync.main() == expected
+    meter.assert_not_called()
+    tariff.assert_called_once()
+    assert calc.call_count == int(bool(lag))
+    workflow = Path(__file__).parents[1] / ".github/workflows/schedule_sync.yml"
+    body = workflow.read_text(encoding="utf8")
+    wrapper = body.split("python -c '", 1)[1].split("'", 1)[0]
+    monkeypatch.setattr(sync, "main", lambda: expected)
+    with pytest.raises(SystemExit) as exit_status:
+        exec(dedent(wrapper), {})
+    assert exit_status.value.code == code
+    line = next(
+        s.strip() for s in body.splitlines() if s.strip().startswith(f"{code})")
+    )
+    assert (
+        "No submission." in line
+        and "$" not in line
+        and "Tariff sync successful" in line
+    )

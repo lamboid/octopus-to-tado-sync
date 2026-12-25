@@ -919,6 +919,7 @@ def get_meter_reading_total_consumption(
     target_unit="target units",
     meter_source="consumption-delta",
     allow_stale_preview=False,
+    on_skip=None,
 ):
     """
     Retrieves total gas consumption and calculates the delta since last Tado reading.
@@ -957,6 +958,8 @@ def get_meter_reading_total_consumption(
                         ("Octopus API queried", "No"),
                     ],
                 )
+                if on_skip is not None:
+                    on_skip("cutoff-covered")
                 return None
 
             checkpoint = get_tado_meter_checkpoint(readings)
@@ -990,12 +993,16 @@ def get_meter_reading_total_consumption(
                             ("Octopus cutoff", cutoff_date),
                         ],
                     )
+                    if on_skip is not None:
+                        on_skip("allocation-pending")
                     return None
                 if cumulative_update is None:
                     print(
                         "No newer calibrated Octopus cumulative reading is available. "
                         "Skipping meter update."
                     )
+                    if on_skip is not None:
+                        on_skip("no-new-register")
                     return None
                 (
                     raw_consumption_delta,
@@ -1020,6 +1027,8 @@ def get_meter_reading_total_consumption(
                         "The newest calibrated Octopus cumulative reading is not "
                         "newer than Tado. Skipping meter update."
                     )
+                    if on_skip is not None:
+                        on_skip("register-covered")
                     return None
                 if stale_preview:
                     print(
@@ -1410,6 +1419,7 @@ def sync_meter(tado, args):
         args.tado_reading_unit,
         args.m3_to_kwh_factor,
     )
+    skip_reasons = []
     meter_update = get_meter_reading_total_consumption(
         args.octopus_api_key,
         args.mprn,
@@ -1421,6 +1431,7 @@ def sync_meter(tado, args):
         target_unit=args.tado_reading_unit,
         meter_source=args.meter_source,
         allow_stale_preview=args.dry_run_meter,
+        on_skip=skip_reasons.append,
     )
 
     if meter_update is not None:
@@ -1445,7 +1456,7 @@ def sync_meter(tado, args):
         else:
             send_reading_to_tado_client(tado, consumption, reading_date)
             return "submitted"
-    return "no-new-reading"
+    return skip_reasons[0] if skip_reasons else "no-new-reading"
 
 
 def sync_requested_tariff(tado, args):
