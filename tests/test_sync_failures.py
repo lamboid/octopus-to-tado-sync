@@ -143,8 +143,6 @@ def test_rate_failure_identifies_public_tariff_not_account(monkeypatch):
 )
 def test_scheduled_reasons(monkeypatch, cli_args, lag, result, expected, code):
     from datetime import date, timedelta
-    from pathlib import Path
-    from textwrap import dedent
 
     current = date.today() - timedelta(days=2 + lag)
     saved = [{"date": str(current), "reading": 1000}]
@@ -163,18 +161,74 @@ def test_scheduled_reasons(monkeypatch, cli_args, lag, result, expected, code):
     meter.assert_not_called()
     tariff.assert_called_once()
     assert calc.call_count == int(bool(lag))
-    workflow = Path(__file__).parents[1] / ".github/workflows/schedule_sync.yml"
-    body = workflow.read_text(encoding="utf8")
-    wrapper = body.split("python -c '", 1)[1].split("'", 1)[0]
     monkeypatch.setattr(sync, "main", lambda: expected)
-    with pytest.raises(SystemExit) as exit_status:
-        exec(dedent(wrapper), {})
-    assert exit_status.value.code == code
-    line = next(
-        s.strip() for s in body.splitlines() if s.strip().startswith(f"{code})")
-    )
+    line = run_wrapper(code)
     assert (
         "No submission." in line
         and "$" not in line
         and "Tariff sync successful" in line
     )
+
+
+@pytest.mark.parametrize(
+    "reason, code",
+    [
+        ("source-invalid", 20),
+        ("source-duplicate", 21),
+        ("unstable", 22),
+        ("no-register", 23),
+        ("allocation-group", 24),
+        ("no-common-date", 25),
+        ("ambiguous", 26),
+        ("not-increasing", 27),
+        ("interval-invalid", 28),
+        ("interval-mismatch", 29),
+        ("decrease", 30),
+        ("no-checkpoint", 31),
+        ("private-unknown", 4),
+        (None, 4),
+    ],
+)
+def test_public_block_codes(monkeypatch, reason, code, capsys):
+    error = sync.MeterCalibrationError("private-detail", reason=reason)
+    monkeypatch.setattr(sync, "main", Mock(side_effect=error))
+    line = run_wrapper(code)
+    assert "exit 1" in line and "$" not in line and "private" not in line
+    assert capsys.readouterr() == ("", "")
+
+
+def run_wrapper(code):
+    from pathlib import Path
+    from textwrap import dedent
+
+    workflow = Path(__file__).parents[1] / ".github/workflows/schedule_sync.yml"
+    body = workflow.read_text(encoding="utf8")
+    wrapper = body.split("python -c '", 1)[1].split("'", 1)[0]
+    with pytest.raises(SystemExit) as status:
+        exec(dedent(wrapper), {})
+    assert status.value.code == code
+    return next(
+        s.strip() for s in body.splitlines() if s.strip().startswith(f"{code})")
+    )
+
+
+@pytest.mark.parametrize("lag,code", [(2, 11), (3, 32)])
+def test_allocation_window_status(monkeypatch, cli_args, lag, code):
+    from datetime import date, timedelta
+
+    saved = [{"date": str(date.today() - timedelta(days=lag + 2)), "reading": 1000}]
+    monkeypatch.setattr(sync, "get_tado_meter_readings", Mock(return_value=saved))
+    monkeypatch.setattr(
+        sync,
+        "get_calibrated_cumulative_delta",
+        Mock(side_effect=sync.PendingAllocation("private-detail")),
+    )
+    meter, tariff = Mock(), Mock()
+    monkeypatch.setattr(sync, "send_reading_to_tado_client", meter)
+    monkeypatch.setattr(sync, "sync_octopus_tariffs_to_tado", tariff)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    line = run_wrapper(code)
+    assert ("exit 1" in line) == (lag > 2)
+    assert "private" not in line
+    meter.assert_not_called()
+    tariff.assert_called_once()

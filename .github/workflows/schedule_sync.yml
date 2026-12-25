@@ -53,8 +53,23 @@ jobs:
         import sync_octopus_tado as sync
         try:
             result = sync.main()
-        except sync.MeterCalibrationError:
-            sys.exit(4)
+        except sync.PendingAllocation:
+            sys.exit(32)
+        except sync.MeterCalibrationError as error:
+            sys.exit({
+                "source-invalid": 20,
+                "source-duplicate": 21,
+                "unstable": 22,
+                "no-register": 23,
+                "allocation-group": 24,
+                "no-common-date": 25,
+                "ambiguous": 26,
+                "not-increasing": 27,
+                "interval-invalid": 28,
+                "interval-mismatch": 29,
+                "decrease": 30,
+                "no-checkpoint": 31,
+            }.get(error.reason, 4))
         sys.exit({
             "submitted": 0,
             "no-new-reading": 3,
@@ -83,6 +98,19 @@ jobs:
           11) echo "No submission. Recent allocation discrepancy deferred. Tariff sync successful." ;;
           12) echo "No submission. No newer calibrated register available. Tariff sync successful." ;;
           13) echo "No submission. Selected register date already covered by Tado. Tariff sync successful." ;;
-          4) echo "Meter calibration or checkpoint blocked; tariff sync attempted."; exit 1 ;;
+          20) echo "Meter blocked. Invalid daily source data. Tariff status unverified."; exit 1 ;;
+        21) echo "Meter blocked. Invalid or duplicate daily source data. Tariff status unverified."; exit 1 ;;
+        22) echo "Meter blocked. Register calibration unstable. Tariff status unverified."; exit 1 ;;
+        23) echo "Meter blocked. No eligible register data. Tariff status unverified."; exit 1 ;;
+        24) echo "Meter blocked. Register date within an allocation group. Tariff status unverified."; exit 1 ;;
+        25) echo "Meter blocked. No shared checkpoint before cutoff. Tariff status unverified."; exit 1 ;;
+        26) echo "Meter blocked. Ambiguous register dates. Tariff status unverified."; exit 1 ;;
+        27) echo "Meter blocked. Register did not increase. Tariff status unverified."; exit 1 ;;
+        28) echo "Meter blocked. Invalid or duplicate daily volume. Tariff status unverified."; exit 1 ;;
+        29) echo "Meter blocked. Daily volumes do not confirm register delta. Tariff status unverified."; exit 1 ;;
+        30) echo "Meter blocked. Proposed reading would decrease. Tariff status unverified."; exit 1 ;;
+        31) echo "Meter blocked. No Tado checkpoint available. Tariff status unverified."; exit 1 ;;
+        32) echo "Meter blocked. Pending allocation beyond deferral window. Tariff status unverified."; exit 1 ;;
+        4) echo "Meter calibration or checkpoint blocked; tariff sync attempted."; exit 1 ;;
           *) echo "Sync failed; check privately before retrying any writes."; exit 1 ;;
         esac
