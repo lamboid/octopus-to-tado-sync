@@ -55,7 +55,14 @@ jobs:
             result = sync.main()
         except sync.MeterCalibrationError:
             sys.exit(4)
-        sys.exit(0 if result == "submitted" else 3)
+        sys.exit({
+            "submitted": 0,
+            "no-new-reading": 3,
+            "cutoff-covered": 10,
+            "allocation-pending": 11,
+            "no-new-register": 12,
+            "register-covered": 13,
+        }.get(result, 1))
         ' \
           --tado-email "$TADO_EMAIL" \
           --tado-password "$TADO_PASSWORD" \
@@ -72,6 +79,10 @@ jobs:
         case "$code" in
           0) echo "New meter reading saved and verified; tariff sync successful." ;;
           3) echo "No new settled meter reading submitted; tariff sync successful." ;;
+          10) echo "No submission. Tado already covers the settlement cutoff. Tariff sync successful." ;;
+          11) echo "No submission. Recent allocation discrepancy deferred. Tariff sync successful." ;;
+          12) echo "No submission. No newer calibrated register available. Tariff sync successful." ;;
+          13) echo "No submission. Selected register date already covered by Tado. Tariff sync successful." ;;
           4) echo "Meter calibration or checkpoint blocked; tariff sync attempted."; exit 1 ;;
           *) echo "Sync failed; check privately before retrying any writes."; exit 1 ;;
         esac
