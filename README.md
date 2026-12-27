@@ -86,12 +86,52 @@ In **Actions**, the public log for the sync step shows only a status message.
 The wrapper suppresses the script's stdout and stderr and unsets
 `GITHUB_STEP_SUMMARY` for the script. This applies to manual runs too.
 
-| Public status (abbreviated) | What it means |
-| --- | --- |
-| New meter reading saved and verified | Tado readback matched and tariff sync succeeded. |
-| No new settled meter reading submitted | No newer reading was due or the meter update was deferred. Tariff sync succeeded. |
-| Meter calibration or checkpoint blocked | The job failed without a meter write. Tariff sync was still attempted. |
-| Sync failed | Check saved readings and tariffs privately before any retry. A write may already have succeeded. |
+The codes below are internal wrapper return codes, not the final GitHub Actions
+job exit codes. The wrapper prints only fixed, allowlisted messages, not
+the private reason details. It maps successful outcomes to a successful step
+and every blocked or unexpected outcome to a failing step.
+
+**Successful outcomes:** all messages below confirm tariff sync succeeded.
+Only code 0 confirms a new meter reading was saved and verified; codes
+3 and 10–13 mean no new meter reading was submitted.
+
+| Wrapper code | Result | Public status (abbreviated) | Meaning |
+| --- | --- | --- | --- |
+| 0 | `submitted` | New meter reading saved and verified | A new meter reading was submitted, Tado readback matched, and tariff sync succeeded. |
+| 3 | `no-new-reading` | No new settled meter reading submitted | Generic successful skip; no meter submission. |
+| 10 | `cutoff-covered` | Tado already covers the settlement cutoff | Tado's latest saved date is at or after the settlement cutoff; no new meter data is due. |
+| 11 | `allocation-pending` | Recent allocation discrepancy deferred | Recent unresolved allocations meet the short deferral rule below; no meter write. |
+| 12 | `no-new-register` | No newer calibrated register available | The calibrated lookup returned no newer reading; no meter write. |
+| 13 | `register-covered` | Selected register date already covered by Tado | The selected register date is no newer than Tado's latest reading; no meter write. |
+
+**Blocked meter outcomes:** no meter reading is submitted. The requested
+tariff sync is still attempted. Codes 20–32 print "Meter blocked" and
+"Tariff status unverified"; code 4 retains the generic calibration/checkpoint
+message ("tariff sync attempted"). Do not interpret either as confirmation
+of a successful tariff sync. Every blocked code fails the step with exit 1.
+
+| Wrapper code | Reason / exception | Public status (abbreviated) | Meaning |
+| --- | --- | --- | --- |
+| 20 | `source-invalid` | Invalid daily source data | A daily source reading could not be parsed as a valid numeric value. |
+| 21 | `source-duplicate` | Invalid or duplicate daily source data | A daily source date is duplicated or its value is non-finite or negative. |
+| 22 | `unstable` | Register calibration unstable | Too few matched days or independent groups, missing/zero factor, or unresolved ratios not eligible for pending-allocation handling. |
+| 23 | `no-register` | No eligible register data | No eligible cumulative register date on or before the cutoff. |
+| 24 | `allocation-group` | Register date within an allocation group | Latest register is inside a reconciled group, not its settled closing date. |
+| 25 | `no-common-date` | No shared checkpoint before cutoff | No earlier settled register date shared by Octopus and Tado. |
+| 26 | `ambiguous` | Ambiguous register dates | Duplicate cumulative register dates in the proposed checkpoint-to-reading period. |
+| 27 | `not-increasing` | Register did not increase | The physical register delta is zero or negative. |
+| 28 | `interval-invalid` | Invalid or duplicate daily volume | Duplicate, non-finite or negative daily volume in the full-delta check. |
+| 29 | `interval-mismatch` | Daily volumes do not confirm register delta | Daily volume coverage is incomplete or its sum times the factor does not exactly match the register delta. |
+| 30 | `decrease` | Proposed reading would decrease | The proposed Tado total is below the latest saved value. |
+| 31 | `no-checkpoint` | No Tado checkpoint available | No saved Tado checkpoint is available for cumulative sync. |
+| 32 | `PendingAllocation` | Pending allocation beyond deferral window | Recent discrepancy qualifies as pending, but Tado is more than two days behind the cutoff. |
+| 4 | Other/unknown | Meter calibration or checkpoint blocked | Unrecognised or absent reason; generic calibration/checkpoint block. |
+
+Any unexpected result or other failure, including a tariff failure or a failed
+meter readback, uses the generic "Sync failed; check privately before retrying
+any writes." message and fails the step. A write may already have succeeded.
+Verify saved readings and tariffs privately before retrying; never bypass a
+calibration or checkpoint guard based on the public status.
 
 ### How meter readings are checked
 
@@ -115,8 +155,10 @@ in m³ and Tado readings in kWh. The cutoff is two days before the run date.
 3. **Defer only recent discrepancies.** Unresolved ratios must be the only
    problem and must fall on the cutoff day or the day before. If Tado's
    latest reading is also within two days of the cutoff, skip the meter
-   write and check again on the next run. Otherwise unresolved ratios or
-   insufficient evidence block submission and fail the job.
+   write and check again on the next run (`allocation-pending`, code 11).
+   If Tado is more than two days behind the cutoff, the same pending
+   allocation blocks submission (code 32). Other unresolved ratios or
+   insufficient evidence block submission and fail the job (`unstable`, code 22).
 4. **Check the full change.** The latest register on or before the cutoff
    must be settled. Use the most recent earlier settled date shared with
    Tado as the checkpoint. Within a group only the closing register can
